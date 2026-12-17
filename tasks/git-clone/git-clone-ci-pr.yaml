@@ -30,12 +30,36 @@ spec:
       git config --global --add user.name ${GIT_AUTHOR_NAME:-jenkins-x-bot}
       git config --global --add user.email ${GIT_AUTHOR_EMAIL:-jenkins-x@jaraxa.com}
       git config --global credential.helper store
-      git clone $REPO_URL $SUBDIR
-      cd $SUBDIR
-      git fetch origin $PULL_PULL_REF:$(echo $JOB_NAME | tr '[:lower:]' '[:upper:]')-$PULL_NUMBER
-      git checkout $(echo $JOB_NAME | tr '[:lower:]' '[:upper:]')-$PULL_NUMBER
-      git reset --hard $PULL_PULL_SHA
-      git submodule update --init -- versionStream/src/dkv-cloud-ci
+
+      # Every step copies the git credentials into the shared $HOME when it starts, and truncates
+      # the file first: here it can still be empty. Read the copy of this step, which is private.
+      CREDS=/tekton/creds/.git-credentials
+      [ -s "$CREDS" ] || CREDS="$HOME/.git-credentials"
+      # The helper only answers "get", so a rejected request does not erase the credentials
+      git_auth() {
+        git -c credential.helper= \
+          -c credential.helper="!f() { if [ \"\$1\" = get ]; then git credential-store --file='$CREDS' get; fi; }; f" "$@"
+      }
+      retry() {
+        attempt=1
+        until "$@"; do
+          [ "$attempt" -lt 3 ] || return 1
+          attempt=$((attempt+1))
+          sleep 5
+          echo "retrying, attempt $attempt of 3"
+        done
+      }
+      fail() { echo "ERROR: $1"; exit 1; }
+
+      # The other steps are already in this directory: git only keeps it after a failed clone
+      # if it existed before
+      mkdir -p $SUBDIR
+      retry git_auth clone $REPO_URL $SUBDIR || fail "could not clone $REPO_URL"
+      cd $SUBDIR || exit 1
+      retry git_auth fetch origin $PULL_PULL_REF:$(echo $JOB_NAME | tr '[:lower:]' '[:upper:]')-$PULL_NUMBER || fail "could not fetch $PULL_PULL_REF"
+      git checkout $(echo $JOB_NAME | tr '[:lower:]' '[:upper:]')-$PULL_NUMBER || exit 1
+      git reset --hard $PULL_PULL_SHA || fail "could not check out $PULL_PULL_SHA"
+      git_auth submodule update --init -- versionStream/src/dkv-cloud-ci
 
       echo "checked out revision: $PULL_PULL_REF:$(echo $JOB_NAME | tr '[:lower:]' '[:upper:]')-$PULL_NUMBER@$PULL_PULL_SHA to dir: $SUBDIR"
     workingDir: /workspace
