@@ -1,0 +1,187 @@
+apiVersion: tekton.dev/v1beta1
+kind: Task
+metadata:
+  creationTimestamp: null
+  name: source-mirror
+spec:
+  stepTemplate:
+    env:
+    - name: HOME
+      value: /tekton/home
+    name: ""
+    resources: {}
+  steps:
+  - env:
+    - name: HOME
+      value: /tekton/home
+    # Every key is optional so that a missing secret fails this step alone, instead of
+    # keeping the whole pipeline pod from starting.
+    - name: SOURCE_MIRROR_URL
+      valueFrom:
+        secretKeyRef:
+          key: url
+          name: source-mirror-git
+          optional: true
+    - name: SOURCE_MIRROR_USERNAME
+      valueFrom:
+        secretKeyRef:
+          key: username
+          name: source-mirror-git
+          optional: true
+    - name: SOURCE_MIRROR_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          key: password
+          name: source-mirror-git
+          optional: true
+    - name: SOURCE_MIRROR_BRANCH
+      valueFrom:
+        secretKeyRef:
+          key: branch
+          name: source-mirror-git
+          optional: true
+    image: ghcr.io/jenkins-x/jx-boot:3.11.107
+    name: source-mirror-sync
+    resources: {}
+    script: |
+      #!/bin/sh
+      # Publishes a filtered copy of this repository into the folder $REPO_NAME of the
+      # mirror repository, as one commit on top of its branch. What is published is
+      # decided by the .source-mirror manifest of the commit being released.
+      # Documentation: tasks/source-mirror/README.md
+      set -e
+
+      MANIFEST=.source-mirror
+      MAX_ATTEMPTS=5
+
+      log()  { echo "source-mirror: $*"; }
+      fail() { echo "source-mirror: ERROR: $*" >&2; exit 1; }
+
+      if [ -f .jx/variables.sh ]; then . ./.jx/variables.sh; fi
+      set -u
+
+      REPO_NAME="${REPO_NAME:-}"
+      case "$REPO_NAME" in
+        ''|.*|*/*) fail "REPO_NAME is not a plain folder name: '$REPO_NAME'" ;;
+      esac
+      if [ -z "${SOURCE_MIRROR_URL:-}" ] || [ -z "${SOURCE_MIRROR_PASSWORD:-}" ]; then
+        fail "secret source-mirror-git (keys url, username, password) is missing or incomplete"
+      fi
+      BRANCH="${SOURCE_MIRROR_BRANCH:-main}"
+      # Postsubmit pipelines commit on top of the pushed commit before this step runs,
+      # so the released commit is PULL_BASE_SHA and not HEAD. On a pull request it is
+      # the head of the pull request.
+      REF="${SOURCE_MIRROR_REF:-${PULL_PULL_SHA:-${PULL_BASE_SHA:-HEAD}}}"
+      REF="$(git rev-parse --verify "$REF^{commit}")" || fail "cannot resolve the commit to publish"
+      VERSION="${VERSION:-$(git rev-parse --short "$REF")}"
+      export GIT_TERMINAL_PROMPT=0
+
+      WORK="$(mktemp -d)"
+      trap 'rm -rf "$WORK"' EXIT
+
+      # --- manifest -------------------------------------------------------------------
+      git show "$REF:$MANIFEST" > "$WORK/manifest.raw" 2>/dev/null \
+        || fail "the commit to publish has no $MANIFEST manifest"
+      tr -d '\r' < "$WORK/manifest.raw" > "$WORK/manifest"
+      : > "$WORK/include"
+      : > "$WORK/exclude"
+      set --
+      while read -r verb path || [ -n "$verb" ]; do
+        case "$verb" in
+          ''|'#'*) continue ;;
+        esac
+        [ -n "$path" ] || fail "$MANIFEST: directive '$verb' has no path"
+        case "$verb" in
+          include|exclude)
+            case "$path" in
+              */*) fail "$MANIFEST: '$verb $path' must name a top-level entry" ;;
+            esac
+            echo "$path" >> "$WORK/$verb"
+            if [ "$verb" = include ]; then set -- "$@" ":(top,literal)$path"; fi
+            ;;
+          exclude-pattern)
+            set -- "$@" ":(top,exclude,glob)$path"
+            ;;
+          *) fail "$MANIFEST: unknown directive '$verb'" ;;
+        esac
+      done < "$WORK/manifest"
+      [ -s "$WORK/include" ] || fail "$MANIFEST includes nothing"
+
+      # Every top-level entry of the commit must be classified, so a new folder is
+      # never published (or silently left out) by accident.
+      git -c core.quotepath=off ls-tree --name-only "$REF" > "$WORK/top"
+      : > "$WORK/unlisted"
+      while IFS= read -r entry; do
+        [ "$entry" = "$MANIFEST" ] && continue
+        included=0
+        excluded=0
+        grep -Fxq -- "$entry" "$WORK/include" && included=1
+        grep -Fxq -- "$entry" "$WORK/exclude" && excluded=1
+        if [ "$included" = 1 ] && [ "$excluded" = 1 ]; then
+          fail "$MANIFEST lists '$entry' as both include and exclude"
+        fi
+        if [ "$included" = 0 ] && [ "$excluded" = 0 ]; then echo "$entry" >> "$WORK/unlisted"; fi
+      done < "$WORK/top"
+      if [ -s "$WORK/unlisted" ]; then
+        echo "source-mirror: ERROR: top-level entries not listed in $MANIFEST" \
+          "(add an 'include' or 'exclude' line for each):" >&2
+        sed 's/^/  /' "$WORK/unlisted" >&2
+        exit 1
+      fi
+
+      # --- export the selected files of the commit ---------------------------------------
+      # A private index keeps the pipeline's own index and working tree out of it: only
+      # files tracked in the commit are exported, whatever .gitignore says.
+      mkdir "$WORK/export"
+      GIT_INDEX_FILE="$WORK/index" git read-tree "$REF"
+      GIT_INDEX_FILE="$WORK/index" git ls-files -z -- "$@" > "$WORK/files"
+      [ -s "$WORK/files" ] || fail "$MANIFEST selects no files"
+      GIT_INDEX_FILE="$WORK/index" git checkout-index -z --stdin --prefix="$WORK/export/" < "$WORK/files"
+      log "$(tr -cd '\0' < "$WORK/files" | wc -c | tr -d ' ') files selected from $REPO_NAME $VERSION"
+
+      # --- publish -----------------------------------------------------------------------
+      # The credential is handed to git by a helper that reads the environment: it is
+      # never written to disk, to the URL or to the process list. The empty helper first
+      # drops the helpers configured globally by earlier steps.
+      helper='!f() { if [ "$1" = get ]; then printf "username=%s\npassword=%s\n" "${SOURCE_MIRROR_USERNAME:-git}" "$SOURCE_MIRROR_PASSWORD"; fi; }; f'
+      git -c credential.helper= -c "credential.helper=$helper" \
+        clone --quiet --single-branch --branch "$BRANCH" "$SOURCE_MIRROR_URL" "$WORK/mirror" \
+        || fail "cannot clone branch $BRANCH of the mirror repository"
+      mirror() {
+        git -C "$WORK/mirror" \
+          -c credential.helper= -c "credential.helper=$helper" \
+          -c "user.name=${SOURCE_MIRROR_AUTHOR_NAME:-jenkins-x}" \
+          -c "user.email=${SOURCE_MIRROR_AUTHOR_EMAIL:-jenkins-x@jaraxasoftware.com}" \
+          "$@"
+      }
+
+      attempt=1
+      while :; do
+        rm -rf "$WORK/mirror/$REPO_NAME"
+        cp -a "$WORK/export" "$WORK/mirror/$REPO_NAME"
+        # -f: a file tracked in the source is published even when a .gitignore matches it.
+        mirror add -A -f -- "$REPO_NAME"
+        if mirror diff --cached --quiet; then
+          log "the mirror already holds $REPO_NAME $VERSION, nothing to publish"
+          exit 0
+        fi
+        log "changes: $(mirror diff --cached --shortstat)"
+        if [ "${SOURCE_MIRROR_DRY_RUN:-false}" = true ]; then
+          mirror diff --cached --name-status
+          log "dry run: nothing was pushed"
+          exit 0
+        fi
+        mirror commit --quiet -m "$REPO_NAME $VERSION"
+        if mirror push --quiet origin "HEAD:refs/heads/$BRANCH"; then
+          log "published $REPO_NAME $VERSION to branch $BRANCH"
+          exit 0
+        fi
+        # Another repository published first: start again from the new tip.
+        [ "$attempt" -lt "$MAX_ATTEMPTS" ] || fail "push rejected $attempt times, giving up"
+        log "push rejected (attempt $attempt of $MAX_ATTEMPTS), retrying on the new tip"
+        sleep "$attempt"
+        attempt=$((attempt + 1))
+        mirror fetch --quiet origin "$BRANCH"
+        mirror reset --quiet --hard FETCH_HEAD
+      done
+    workingDir: /workspace/source
