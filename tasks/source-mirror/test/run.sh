@@ -149,7 +149,7 @@ check_not "the manifest is not published"              mirror_has "repoA/.source
 check_not "files gone from the source are removed"     mirror_has "repoA/stale.txt"
 check     "other folders of the mirror are untouched"  mirror_has "other/keep.txt"
 check     "exactly one commit is added"                test "$(mirror_count)" = "$((before + 1))"
-check     "commit message is '<repo> <version>'"       test "$(git --git-dir="$MIRROR" log -1 --format=%s main)" = "repoA 1.2.3"
+check     "commit message is 'Release <repo> v<version>'" test "$(git --git-dir="$MIRROR" log -1 --format=%s main)" = "Release repoA v1.2.3"
 check_not "password is not printed"                    grep -F -- "$PASSWORD" "$TMP/out"
 check_not "password is not stored by the global credential helper" grep -rF -- "$PASSWORD" "$HOME"
 
@@ -165,7 +165,14 @@ new_mirror; new_source "$TMP/src3"
 mkdir -p "$TMP/src3/.jx"
 printf 'export VERSION=9.9.9\nexport REPO_NAME=repoA\n' > "$TMP/src3/.jx/variables.sh"
 if run_sync "$TMP/src3" "VERSION=" "REPO_NAME="; then ok "sync exits 0"; else fail "sync exits 0" "$(tail -5 "$TMP/out")"; fi
-check     "commit message uses the pipeline version" test "$(git --git-dir="$MIRROR" log -1 --format=%s main)" = "repoA 9.9.9"
+check     "commit message uses the pipeline version" test "$(git --git-dir="$MIRROR" log -1 --format=%s main)" = "Release repoA v9.9.9"
+
+# --- 3b. without a pipeline version the commit hash names the release -------------------------
+echo "3b. no version"
+new_mirror; new_source "$TMP/src3b"
+short="$(git -C "$TMP/src3b" rev-parse --short HEAD)"
+if run_sync "$TMP/src3b" "VERSION="; then ok "sync exits 0"; else fail "sync exits 0" "$(tail -5 "$TMP/out")"; fi
+check     "commit message falls back to the short hash, without v" test "$(git --git-dir="$MIRROR" log -1 --format=%s main)" = "Release repoA $short"
 check_not "untracked pipeline files are not published" mirror_has "repoA/.jx/variables.sh"
 
 # --- 4. unclassified top-level entry fails closed --------------------------------------------

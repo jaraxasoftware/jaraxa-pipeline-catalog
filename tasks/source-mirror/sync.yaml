@@ -73,7 +73,13 @@ spec:
       # the head of the pull request.
       REF="${SOURCE_MIRROR_REF:-${PULL_PULL_SHA:-${PULL_BASE_SHA:-HEAD}}}"
       REF="$(git rev-parse --verify "$REF^{commit}")" || fail "cannot resolve the commit to publish"
-      VERSION="${VERSION:-$(git rev-parse --short "$REF")}"
+      # Label of the release in the mirror: v<version>, or the short hash when the
+      # pipeline has no version.
+      case "${VERSION:-}" in
+        '')     RELEASE="$(git rev-parse --short "$REF")" ;;
+        [0-9]*) RELEASE="v$VERSION" ;;
+        *)      RELEASE="$VERSION" ;;
+      esac
       export GIT_TERMINAL_PROMPT=0
 
       WORK="$(mktemp -d)"
@@ -137,7 +143,7 @@ spec:
       GIT_INDEX_FILE="$WORK/index" git ls-files -z -- "$@" > "$WORK/files"
       [ -s "$WORK/files" ] || fail "$MANIFEST selects no files"
       GIT_INDEX_FILE="$WORK/index" git checkout-index -z --stdin --prefix="$WORK/export/" < "$WORK/files"
-      log "$(tr -cd '\0' < "$WORK/files" | wc -c | tr -d ' ') files selected from $REPO_NAME $VERSION"
+      log "$(tr -cd '\0' < "$WORK/files" | wc -c | tr -d ' ') files selected from $REPO_NAME $RELEASE"
 
       # --- publish -----------------------------------------------------------------------
       # The credential is handed to git by a helper that reads the environment: it is
@@ -162,7 +168,7 @@ spec:
         # -f: a file tracked in the source is published even when a .gitignore matches it.
         mirror add -A -f -- "$REPO_NAME"
         if mirror diff --cached --quiet; then
-          log "the mirror already holds $REPO_NAME $VERSION, nothing to publish"
+          log "the mirror already holds $REPO_NAME $RELEASE, nothing to publish"
           exit 0
         fi
         log "changes: $(mirror diff --cached --shortstat)"
@@ -171,9 +177,9 @@ spec:
           log "dry run: nothing was pushed"
           exit 0
         fi
-        mirror commit --quiet -m "$REPO_NAME $VERSION"
+        mirror commit --quiet -m "Release $REPO_NAME $RELEASE"
         if mirror push --quiet origin "HEAD:refs/heads/$BRANCH"; then
-          log "published $REPO_NAME $VERSION to branch $BRANCH"
+          log "published $REPO_NAME $RELEASE to branch $BRANCH"
           exit 0
         fi
         # Another repository published first: start again from the new tip.

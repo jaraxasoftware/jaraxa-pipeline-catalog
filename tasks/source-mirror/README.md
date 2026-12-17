@@ -20,24 +20,29 @@ Add the step at the end of `.lighthouse/jenkins-x/release.yaml`, after the promo
 
 It publishes the commit that triggered the pipeline (`PULL_BASE_SHA`), not the working
 tree, so build output and the release commit of the pipeline never reach the mirror. The
-commit message in the mirror is `<repository> <version>`; no source commit message,
-author or hash is copied.
+commit message in the mirror is `Release <repository> v<version>`; no source commit
+message, author or hash is copied.
 
 ## The `.source-mirror` manifest
 
 The repository says what is published in a `.source-mirror` file at its root:
 
 ```text
-# comment
-include src                 # top-level entry that is published
+# Top-level entries that are published
+include src
 include package.json
-exclude charts              # top-level entry that stays private
+
+# Top-level entries that stay private
+exclude charts
 exclude README.md
-exclude-pattern **/*.md     # files left out of the included entries (git glob pathspec)
+
+# Files left out of the included entries (git glob pathspec)
+exclude-pattern **/*.md
 exclude-pattern src/internal
 ```
 
 - `include` and `exclude` take one top-level entry (file or folder) each.
+- A comment takes its own line, starting with `#`; the rest of a directive line is the path.
 - Every top-level entry of the repository must have an `include` or an `exclude` line.
   The step fails on an unlisted entry, so a new folder is never published, or left out,
   by accident.
